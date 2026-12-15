@@ -183,22 +183,56 @@ pub(super) fn root_of(s: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+/// The loader's message when BIN cannot start: `BIN --version` exits 127 or its libraries don't load, in the
+/// environment setup runs it in. Any other failure of the probe (another exit, no answer in time) is not one.
+pub(crate) fn wont_load(bin: &Path) -> Option<String> {
+    let mut c = super::super::command(bin);
+    c.arg("--version");
+    let o = crate::devlife::output_within(&mut c, std::time::Duration::from_secs(30))?;
+    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    if o.status.code() != Some(127) && !err.contains("error while loading shared libraries") {
+        return None;
+    }
+    Some(if err.is_empty() { "exit status 127".into() } else { err })
+}
+
+/// BIN as BUILD makes it, unless it is CURRENT and starts. A build of a toolchain that is gone keeps working while its
+/// libraries load, so only one that cannot start is rebuilt, once: if the new one cannot start either, that is an error.
+fn ensure_starts(bin: &Path, current: bool, say: Say, build: impl FnOnce(Say) -> Result<()>) -> Result<()> {
+    if current && bin.is_file() {
+        let Some(why) = wont_load(bin) else { return Ok(()) };
+        say(&format!("{} does not start ({why}): rebuilding it", bin.display()));
+        // an incremental build keeps an output it thinks is up to date
+        std::fs::remove_file(bin)?;
+    }
+    build(&mut *say)?;
+    if let Some(why) = wont_load(bin) {
+        bail!("{} still does not start after a rebuild with the current Swift toolchain: {why}", bin.display());
+    }
+    Ok(())
+}
+
 /// xtool at the pinned commit, with the Swift runtime libraries next to it ($ORIGIN only); ~/.local/bin/xtool links to it
 pub fn install_xtool(say: Say) -> Result<()> {
     let p = pins::get("xtool");
     let src = home().join(".cache/omarchy-apple-dev").join(format!("xtool-{}", p.commit));
     let dest = home().join(".local/lib/omarchy-apple-dev").join(format!("xtool-{}", p.commit));
     // the runtime libraries are copied after xtool: checking libswiftCore.so too finishes a run that stopped there
-    if !dest.join("xtool").is_file() || !dest.join("libswiftCore.so").exists() {
+    ensure_starts(&dest.join("xtool"), dest.join("libswiftCore.so").exists(), say, |say| {
         // (before the build, which would stop minutes in)
         if let Some(why) = super::super::status::imobiledevice_too_old() {
             bail!("{why}");
         }
         fetch_commit(&p.repo, &p.commit, &src)?;
-        say(&format!("Building xtool {} (first run: about 7 minutes)", p.commit));
-        swift_build(&src, &["-c", "release", "--product", "xtool", "-Xswiftc", "-no-toolchain-stdlib-rpath"], say)?;
         let o = tc_command("swift").args(["build", "-c", "release", "--show-bin-path"]).args(NATIVE).current_dir(&src).output()?;
         let bin = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+        // no installed xtool (none yet, or one that could not start): linked again, as SwiftPM keeps an output it finds
+        // up to date (the build's own output runs only beside the runtime libraries, so it cannot be probed here)
+        if !dest.join("xtool").exists() && bin.is_absolute() {
+            let _ = std::fs::remove_file(bin.join("xtool"));
+        }
+        say(&format!("Building xtool {} (first run: about 7 minutes)", p.commit));
+        swift_build(&src, &["-c", "release", "--product", "xtool", "-Xswiftc", "-no-toolchain-stdlib-rpath"], say)?;
         let runtime = toolchain_root()?.join("usr/lib/swift/linux");
         std::fs::create_dir_all(&dest)?;
         install(&bin.join("xtool"), &dest.join("xtool"), 0o755)?;
@@ -209,7 +243,8 @@ pub fn install_xtool(say: Say) -> Result<()> {
                 install(&lib, &dest.join(lib.file_name().unwrap()), 0o644)?;
             }
         }
-    }
+        Ok(())
+    })?;
     link(&dest.join("xtool"), &home().join(".local/bin/xtool"))
 }
 
@@ -431,26 +466,35 @@ fn actool_source() -> String {
     format!("{:x}", h.finalize())
 }
 
-/// Builds actool (tools/dev/actool, a Swift package) unless the build is of these sources; returns it
+/// Builds actool (tools/dev/actool, a Swift package) unless the build is of these sources and starts; returns it
 pub fn build_actool(say: Say) -> Result<PathBuf> {
     let (pkg, stamp, src) = (assets().join("actool"), actool_build().join("stamp"), actool_source());
-    if !actool_bin().is_file() || std::fs::read_to_string(&stamp).ok().as_deref() != Some(src.as_str()) {
+    let current = std::fs::read_to_string(&stamp).ok().as_deref() == Some(src.as_str());
+    ensure_starts(&actool_bin(), current, say, |say| {
         swift_build(&pkg, &["-c", "release", "--product", "actool", "--package-path", &pkg.to_string_lossy(), "--scratch-path", &actool_build().to_string_lossy()], say)?;
         std::fs::write(&stamp, &src)?;
-    }
+        Ok(())
+    })?;
     Ok(actool_bin())
 }
 
-/// An install made before actool moved to tools/dev built it from the same pinned sources into the SDK bundle: that
-/// one is kept as this build (repair re-registers the bundle, and rebuilding would fetch its packages again)
+/// An install made before actool moved to tools/dev built it from the same pinned sources into the SDK bundle: the
+/// first copy there that starts is kept as this build (repair re-registers the bundle, and rebuilding would fetch its
+/// packages again)
 pub fn keep_installed_actool() -> Result<()> {
-    let have = tools::dirs(tools::Place::SdkPlatforms).into_iter().map(|d| d.join("actool")).find(|p| p.is_file());
-    if let (false, Some(a)) = (actool_bin().is_file(), have) {
+    if actool_bin().is_file() {
+        return Ok(());
+    }
+    if let Some(a) = first_that_starts(tools::dirs(tools::Place::SdkPlatforms).into_iter().map(|d| d.join("actool"))) {
         std::fs::create_dir_all(actool_bin().parent().unwrap())?;
         install(&a, &actool_bin(), 0o755)?;
         std::fs::write(actool_build().join("stamp"), actool_source())?;
     }
     Ok(())
+}
+
+fn first_that_starts(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|p| p.is_file() && wont_load(p).is_none())
 }
 
 /// Builds actool and installs the SDK tools; patches the SDK and the toolchain for Swift Build on Linux
@@ -835,6 +879,75 @@ mod tests {
         assert_eq!(repair_plan(&t.join("cs"), EXP, None, Some(&app)).1, Plan::Build(Source::App(app.clone())));
         // no cache + Xcode.app: rebuilt
         assert_eq!(repair_plan(&t.join("cx"), EXP, None, Some(&app)).1, Plan::Build(Source::App(app)));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    const STARTS: &str = "#!/bin/sh\necho 'xtool commit 0'\n";
+    const WONT_LOAD: &str = "#!/bin/sh\necho \"$0: error while loading shared libraries: libicuuc.so.74: cannot open shared object file\" >&2\nexit 127\n";
+    const FAILS: &str = "#!/bin/sh\necho 'no such option' >&2\nexit 3\n";
+
+    fn script(p: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_path_buf()
+    }
+
+    /// FROM at AT as a hard link: a file opened for writing just before it runs can fail with ETXTBSY when another
+    /// test forks meanwhile
+    fn put(from: &Path, at: &Path) {
+        let _ = std::fs::remove_file(at);
+        std::fs::hard_link(from, at).unwrap();
+    }
+
+    /// (TMPDIR must allow running scripts: set it elsewhere for a noexec /tmp)
+    #[test]
+    fn rebuilt_only_when_it_cannot_start() {
+        let t = tmp("starts");
+        let bin = t.join("xtool");
+        let (starts, wont, fails) = (script(&t.join("s/starts"), STARTS), script(&t.join("s/wont"), WONT_LOAD), script(&t.join("s/fails"), FAILS));
+        let run = |installed: &Path, current: bool, rebuilt: &Path| {
+            put(installed, &bin);
+            let mut builds = 0;
+            let mut said = vec![];
+            let r = ensure_starts(&bin, current, &mut |l| said.push(l.to_string()), |_| {
+                builds += 1;
+                put(rebuilt, &bin);
+                Ok(())
+            });
+            (r, builds, said)
+        };
+
+        let (r, builds, said) = run(&wont, true, &starts);
+        assert!(r.is_ok() && builds == 1, "one that cannot load: rebuilt ({r:?})");
+        assert!(said.iter().any(|l| l.contains("libicuuc.so.74")), "{said:?}");
+        assert!(wont_load(&bin).is_none(), "the rebuilt one starts");
+
+        let (r, builds, _) = run(&starts, true, &wont);
+        assert!(r.is_ok() && builds == 0, "one that starts: kept");
+
+        let (r, builds, _) = run(&fails, true, &wont);
+        assert!(r.is_ok() && builds == 0, "a probe that fails without a load error: kept");
+
+        let (r, builds, _) = run(&starts, false, &starts);
+        assert!(r.is_ok() && builds == 1, "stale: rebuilt as before");
+
+        let (r, builds, _) = run(&wont, true, &wont);
+        let e = format!("{:#}", r.unwrap_err());
+        assert_eq!(builds, 1, "rebuilt once, not again");
+        assert!(e.contains("still does not start") && e.contains("libicuuc.so.74"), "{e}");
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn installed_actool_that_starts() {
+        let t = tmp("copies");
+        let bad = script(&t.join("iPhoneOS/actool"), WONT_LOAD);
+        let good = script(&t.join("iPhoneSimulator/actool"), STARTS);
+        let later = script(&t.join("XROS/actool"), STARTS);
+        assert_eq!(first_that_starts([bad.clone()]), None, "a copy that cannot load is not reused");
+        assert_eq!(first_that_starts([t.join("MacOSX/actool"), bad, good.clone(), later]), Some(good), "the first that starts");
         std::fs::remove_dir_all(&t).unwrap();
     }
 

@@ -370,7 +370,7 @@ fn ship_mac(d: &Path, notarize: bool) -> Result<i32> {
         Some(a) => PathBuf::from(a),
         None => {
             let a = super::setup::sdk::actool_bin();
-            if a.is_file() {
+            if a.is_file() && super::setup::sdk::wont_load(&a).is_none() {
                 a
             } else {
                 super::setup::sdk::build_actool(&mut |l| eprintln!("{l}"))?
